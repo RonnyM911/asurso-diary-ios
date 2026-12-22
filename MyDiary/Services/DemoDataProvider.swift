@@ -20,7 +20,7 @@ enum DemoDataProvider {
         let grades: [GradeItem] = [
             GradeItem(
                 id: "demo-g1", assignmentId: 1001, subject: "Алгебра", value: 5,
-                rawWeight: 30, displayWeight: 3.0, date: dayOffset(0),
+                rawWeight: 10, displayWeight: 10, date: dayOffset(0), gradedAt: Date(),
                 assignmentType: "Контрольная работа",
                 assignmentTitle: "Контрольная работа №3: Квадратные неравенства",
                 comment: "Решено всё без ошибок, молодец!",
@@ -28,7 +28,7 @@ enum DemoDataProvider {
             ),
             GradeItem(
                 id: "demo-g2", assignmentId: 1002, subject: "Алгебра", value: 4,
-                rawWeight: 20, displayWeight: 2.0, date: dayOffset(-5),
+                rawWeight: 8, displayWeight: 8, date: dayOffset(-5), gradedAt: nil,
                 assignmentType: "Самостоятельная работа",
                 assignmentTitle: "Самостоятельная работа по графикам функций",
                 comment: "Небольшая ошибка в 4-м номере",
@@ -36,7 +36,7 @@ enum DemoDataProvider {
             ),
             GradeItem(
                 id: "demo-g3", assignmentId: 1003, subject: "Алгебра", value: 4,
-                rawWeight: 10, displayWeight: 1.0, date: dayOffset(-10),
+                rawWeight: 5, displayWeight: 5, date: dayOffset(-10), gradedAt: nil,
                 assignmentType: "Домашнее задание",
                 assignmentTitle: "№ 412–418 (четные)",
                 comment: "",
@@ -44,7 +44,7 @@ enum DemoDataProvider {
             ),
             GradeItem(
                 id: "demo-g4", assignmentId: 1004, subject: "Русский язык", value: 4,
-                rawWeight: 30, displayWeight: 3.0, date: dayOffset(-1),
+                rawWeight: 10, displayWeight: 10, date: dayOffset(-1), gradedAt: nil,
                 assignmentType: "Диктант",
                 assignmentTitle: "Итоговый диктант с грамматическим заданием",
                 comment: "2 пунктуационные ошибки",
@@ -52,7 +52,7 @@ enum DemoDataProvider {
             ),
             GradeItem(
                 id: "demo-g5", assignmentId: 1005, subject: "Русский язык", value: 5,
-                rawWeight: 10, displayWeight: 1.0, date: dayOffset(-6),
+                rawWeight: 5, displayWeight: 5, date: dayOffset(-6), gradedAt: nil,
                 assignmentType: "Ответ на уроке",
                 assignmentTitle: "Разбор сложноподчинённых предложений",
                 comment: "Отличный устный ответ",
@@ -60,7 +60,7 @@ enum DemoDataProvider {
             ),
             GradeItem(
                 id: "demo-g6", assignmentId: 1006, subject: "Физика", value: 5,
-                rawWeight: 20, displayWeight: 2.0, date: dayOffset(0),
+                rawWeight: 8, displayWeight: 8, date: dayOffset(0), gradedAt: Date(),
                 assignmentType: "Лабораторная работа",
                 assignmentTitle: "Измерение ускорения свободного падения",
                 comment: "Аккуратные расчёты и вывод",
@@ -68,7 +68,7 @@ enum DemoDataProvider {
             ),
             GradeItem(
                 id: "demo-g7", assignmentId: 1007, subject: "Физика", value: 3,
-                rawWeight: 20, displayWeight: 2.0, date: dayOffset(-7),
+                rawWeight: 8, displayWeight: 8, date: dayOffset(-7), gradedAt: nil,
                 assignmentType: "Тестирование",
                 assignmentTitle: "Законы Ньютона (вариант 2)",
                 comment: "Повтори формулу второго закона",
@@ -76,7 +76,7 @@ enum DemoDataProvider {
             ),
             GradeItem(
                 id: "demo-g8", assignmentId: 1008, subject: "Информатика", value: 5,
-                rawWeight: 20, displayWeight: 2.0, date: dayOffset(-2),
+                rawWeight: 8, displayWeight: 8, date: dayOffset(-2), gradedAt: nil,
                 assignmentType: "Практическая работа",
                 assignmentTitle: "Алгоритмы на Python: циклы и списки",
                 comment: "Код чистый и быстрый",
@@ -84,7 +84,7 @@ enum DemoDataProvider {
             ),
             GradeItem(
                 id: "demo-g9", assignmentId: 1009, subject: "История", value: 4,
-                rawWeight: 15, displayWeight: 1.5, date: dayOffset(-3),
+                rawWeight: 6, displayWeight: 6, date: dayOffset(-3), gradedAt: nil,
                 assignmentType: "Работа с картой",
                 assignmentTitle: "Походы и реформы XIX века",
                 comment: "",
@@ -92,7 +92,7 @@ enum DemoDataProvider {
             ),
             GradeItem(
                 id: "demo-g10", assignmentId: 1010, subject: "Английский язык", value: 5,
-                rawWeight: 10, displayWeight: 1.0, date: dayOffset(-1),
+                rawWeight: 5, displayWeight: 5, date: dayOffset(-1), gradedAt: nil,
                 assignmentType: "Аудирование",
                 assignmentTitle: "Unit 4 Listening Comprehension",
                 comment: "100%",
@@ -209,9 +209,10 @@ enum DemoDataProvider {
             assignmentId: nil,
             subject: "Физика",
             value: 5,
-            rawWeight: 30,
-            displayWeight: 3.0,
+            rawWeight: 10,
+            displayWeight: 10,
             date: Date(),
+            gradedAt: Date(),
             assignmentType: "Контрольная работа",
             assignmentTitle: "Контрольная работа: Законы сохранения",
             comment: "Отлично справился со всеми задачами!",

@@ -8,9 +8,10 @@ struct GradeItem: Identifiable, Codable, Hashable {
     let assignmentId: Int?      // Raw ASURSO assignmentId for fetching details
     let subject: String
     let value: Int              // 2, 3, 4, 5
-    let rawWeight: Double       // Raw weight from ASURSO (e.g. 10, 20, 30 or 1, 2, 3)
-    let displayWeight: Double   // Normalized multiplier (e.g. 1.0, 1.5, 2.0, 3.0)
+    let rawWeight: Double       // Raw weight from ASURSO (e.g. 8, 10, 20 or 1, 2, 3)
+    let displayWeight: Double   // Normalized multiplier or raw weight
     let date: Date              // Lesson / due date
+    let gradedAt: Date?         // Exact timestamp teacher set the grade (mark.modifyDate)
     let assignmentType: String  // "Контрольная работа", "Ответ на уроке", etc.
     let assignmentTitle: String // Description/topic of the graded work
     let comment: String         // Teacher's markComment if any
@@ -19,6 +20,13 @@ struct GradeItem: Identifiable, Codable, Hashable {
     let termName: String?
 
     var weightLabel: String {
+        if rawWeight > 5 {
+            if rawWeight.truncatingRemainder(dividingBy: 1) == 0 {
+                return "в.\(Int(rawWeight))"
+            } else {
+                return String(format: "в.%.1f", rawWeight)
+            }
+        }
         if displayWeight.truncatingRemainder(dividingBy: 1) == 0 {
             return "×\(Int(displayWeight))"
         } else {
@@ -27,7 +35,8 @@ struct GradeItem: Identifiable, Codable, Hashable {
     }
 
     var effectiveWeight: Double {
-        max(displayWeight, 0.1)
+        if rawWeight > 0 { return rawWeight }
+        return max(displayWeight, 0.1)
     }
 
     var color: Color {

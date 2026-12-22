@@ -137,7 +137,8 @@ private struct HomeworkRowView: View {
                             .foregroundColor(done ? .secondary : .primary)
                         Spacer()
                         if let w = item.weight, w > 1.0 {
-                            Text("вес ×\(w.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(w))" : String(format: "%.1f", w))")
+                            let wText = w > 5 ? "вес \(Int(w))" : "вес ×\(w.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(w))" : String(format: "%.1f", w))"
+                            Text(wText)
                                 .font(.caption2.bold())
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)

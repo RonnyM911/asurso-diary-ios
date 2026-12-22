@@ -18,15 +18,32 @@ struct ASURSOStudentDTO: Decodable {
     let classId: Int?
 }
 
+struct ASURSOOrganizationDTO: Decodable {
+    let id: Int?
+    let name: String?
+}
+
 struct ASURSOContextResponse: Decodable {
     let schoolYearId: Int?
     let schoolId: Int?
     let userId: Int?
     let currentDate: String?
+    let organization: ASURSOOrganizationDTO?
+    let schoolyear: ASURSOYearResponse?
+}
+
+struct ASURSODashboardResponse: Decodable {
+    let classId: Int?
+    let className: String?
+    let termId: Int?
+    let termName: String?
+    let termStartDate: String?
+    let termEndDate: String?
 }
 
 struct ASURSOYearResponse: Decodable {
     let id: Int
+    let schoolId: Int?
     let name: String?
     let startDate: String?
     let endDate: String?
@@ -105,9 +122,10 @@ struct ASURSOMarkDTO: Decodable {
     let mark: Int?
     let resultScore: Double?
     let dutyMark: Bool?
+    let modifyDate: String?
 
     enum CodingKeys: String, CodingKey {
-        case assignmentId, studentId, mark, resultScore, dutyMark
+        case assignmentId, studentId, mark, resultScore, dutyMark, modifyDate
     }
 
     init(from decoder: Decoder) throws {
@@ -123,6 +141,7 @@ struct ASURSOMarkDTO: Decodable {
         }
         resultScore = try? c.decode(Double.self, forKey: .resultScore)
         dutyMark = try? c.decode(Bool.self, forKey: .dutyMark)
+        modifyDate = try? c.decode(String.self, forKey: .modifyDate)
     }
 }
 

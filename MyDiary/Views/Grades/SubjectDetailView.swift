@@ -6,7 +6,11 @@ struct SubjectDetailView: View {
 
     // Interactive "What-If" Grade Simulator
     @State private var simulatedGrades: [GradeItem] = []
-    @State private var selectedSimWeight: Double = 1.0
+    @State private var selectedSimWeight: Double = 10.0
+
+    private var usesLargeWeights: Bool {
+        summary.grades.contains { $0.rawWeight > 5 }
+    }
 
     private var threshold: Double {
         store.snapshot.settings.roundingThreshold
@@ -79,13 +83,24 @@ struct SubjectDetailView: View {
             // Interactive Simulator ("Что получить, чтобы поднять балл")
             Section {
                 VStack(alignment: .leading, spacing: 10) {
-                    Picker("Вес оценки", selection: $selectedSimWeight) {
-                        Text("×1").tag(1.0)
-                        Text("×1.5").tag(1.5)
-                        Text("×2").tag(2.0)
-                        Text("×3").tag(3.0)
+                    if usesLargeWeights {
+                        Picker("Вес оценки", selection: $selectedSimWeight) {
+                            Text("в.5").tag(5.0)
+                            Text("в.8").tag(8.0)
+                            Text("в.10").tag(10.0)
+                            Text("в.15").tag(15.0)
+                            Text("в.20").tag(20.0)
+                        }
+                        .pickerStyle(.segmented)
+                    } else {
+                        Picker("Вес оценки", selection: $selectedSimWeight) {
+                            Text("×1").tag(1.0)
+                            Text("×1.5").tag(1.5)
+                            Text("×2").tag(2.0)
+                            Text("×3").tag(3.0)
+                        }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
 
                     HStack(spacing: 8) {
                         ForEach([5, 4, 3, 2], id: \.self) { val in
@@ -190,6 +205,9 @@ struct SubjectDetailView: View {
         .listStyle(.insetGrouped)
         .navigationTitle(summary.subject)
         .navigationBarTitleDisplayMode(.large)
+        .onAppear {
+            selectedSimWeight = usesLargeWeights ? 10.0 : 1.0
+        }
     }
 
     private var targetAdvice: String? {
@@ -206,23 +224,29 @@ struct SubjectDetailView: View {
             nextTarget = (3, threshold - 2.0)
         }
 
-        let needX1 = GradeCalculator.gradesNeeded(currentGrades: combinedGrades, targetAverage: nextTarget.1, withMark: 5, weight: 1.0)
-        let needX2 = GradeCalculator.gradesNeeded(currentGrades: combinedGrades, targetAverage: nextTarget.1, withMark: 5, weight: 2.0)
-        if let n1 = needX1, let n2 = needX2 {
-            return "До \(nextTarget.0) (\(String(format: "%.2f", nextTarget.1))) нужно: \(n1) шт. «5» (×1) или \(n2) шт. «5» (×2)."
+        let wLow: Double = usesLargeWeights ? 5.0 : 1.0
+        let wHigh: Double = usesLargeWeights ? 10.0 : 2.0
+        let labelLow = usesLargeWeights ? "в.5" : "×1"
+        let labelHigh = usesLargeWeights ? "в.10" : "×2"
+        let needLow = GradeCalculator.gradesNeeded(currentGrades: combinedGrades, targetAverage: nextTarget.1, withMark: 5, weight: wLow)
+        let needHigh = GradeCalculator.gradesNeeded(currentGrades: combinedGrades, targetAverage: nextTarget.1, withMark: 5, weight: wHigh)
+        if let n1 = needLow, let n2 = needHigh {
+            return "До \(nextTarget.0) (\(String(format: "%.2f", nextTarget.1))) нужно: \(n1) шт. «5» (\(labelLow)) или \(n2) шт. «5» (\(labelHigh))."
         }
         return nil
     }
 
     private func addSimulated(value: Int, weight: Double) {
+        let effectiveW = usesLargeWeights ? weight : min(weight, 3.0)
         let sim = GradeItem(
             id: "sim-\(UUID().uuidString)",
             assignmentId: nil,
             subject: summary.subject,
             value: value,
-            rawWeight: weight * 10,
-            displayWeight: weight,
+            rawWeight: effectiveW,
+            displayWeight: effectiveW,
             date: Date(),
+            gradedAt: Date(),
             assignmentType: "Симуляция",
             assignmentTitle: "",
             comment: "",

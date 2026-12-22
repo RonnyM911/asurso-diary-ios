@@ -212,7 +212,7 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
                         for (let i = 0; i < st.length; i++) {
                             const key = st.key(i);
                             const val = st.getItem(key) || '';
-                            if (key && key.toLowerCase() === 'at' && val.length >= 6) { tok = val; break; }
+                            if (key && (key.toLowerCase() === 'at' || key === 'netcity.access-token') && val.length >= 6) { tok = val; break; }
                             if (val.includes('"at"')) {
                                 try {
                                     const parsed = JSON.parse(val);
@@ -375,9 +375,9 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
                 let urlStr = (webView.url?.absoluteString ?? "").lowercased()
                 if urlStr.contains("gosuslugi") {
                     self.parent.statusText = "Войдите через Госуслуги..."
-                } else if urlStr.contains("/angular/school/studentdiary") {
+                } else if urlStr.contains("/app/diary/") || urlStr.contains("/studentdiary") {
                     self.parent.statusText = "Жду загрузки уроков дневника..."
-                } else if urlStr.contains("/angular/school/") {
+                } else if urlStr.contains("/angular/school/") || urlStr.contains("/app/") {
                     self.parent.statusText = "Откройте вкладку «Дневник» в меню сайта!"
                 } else {
                     self.parent.statusText = "1. Выберите лицей № 16 (БЕЗ ДО) → 2. Откройте «Дневник»"

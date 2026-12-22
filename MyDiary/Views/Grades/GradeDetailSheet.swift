@@ -71,9 +71,13 @@ struct GradeDetailSheet: View {
 
                     // Detailed Facts: When, Why, Weight, Comment, Teacher
                     VStack(spacing: 0) {
-                        DetailRow(icon: "calendar", color: .blue, label: "Когда поставлена", value: fullDateString(grade.date))
+                        DetailRow(icon: "calendar", color: .blue, label: "Дата урока", value: fullDateString(grade.date))
+                        if let gradedAt = grade.gradedAt {
+                            Divider().padding(.leading, 44)
+                            DetailRow(icon: "clock.badge.checkmark.fill", color: .green, label: "Выставлена учителем", value: fullDateTimeString(gradedAt))
+                        }
                         Divider().padding(.leading, 44)
-                        DetailRow(icon: "scalemass.fill", color: .indigo, label: "Вес оценки", value: "\(grade.weightLabel) (в АСУ РСО: \(Int(grade.rawWeight)))")
+                        DetailRow(icon: "scalemass.fill", color: .indigo, label: "Вес оценки", value: grade.rawWeight > 5 ? "Вес \(Int(grade.rawWeight))" : "\(grade.weightLabel) (вес \(Int(grade.rawWeight)))")
                         Divider().padding(.leading, 44)
                         DetailRow(icon: "tag.fill", color: .orange, label: "За что (тип работы)", value: grade.assignmentType)
 
@@ -164,6 +168,14 @@ struct GradeDetailSheet: View {
         df.locale = Locale(identifier: "ru_RU")
         df.timeZone = TimeZone(identifier: "Europe/Samara") ?? .current
         df.dateFormat = "d MMMM yyyy (EEEE)"
+        return df.string(from: date)
+    }
+
+    private func fullDateTimeString(_ date: Date) -> String {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "ru_RU")
+        df.timeZone = TimeZone(identifier: "Europe/Samara") ?? .current
+        df.dateFormat = "d MMMM yyyy, HH:mm"
         return df.string(from: date)
     }
 }

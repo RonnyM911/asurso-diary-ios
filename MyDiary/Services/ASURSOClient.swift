@@ -26,11 +26,16 @@ enum ASURSOError: LocalizedError {
 struct ASURSOBootstrapInfo {
     let studentId: Int
     let studentName: String
+    let schoolId: Int?
+    let schoolName: String?
     let className: String
     let yearId: Int
     let yearName: String?
     let yearStart: Date?
     let yearEnd: Date?
+    let termName: String?
+    let termStart: Date?
+    let termEnd: Date?
     let initWeekStart: Date?
     let serverDate: Date?
     let assignmentTypes: [Int: String]
@@ -57,6 +62,7 @@ final class ASURSOClient {
     private let apiDateFormatter: DateFormatter
     private let ruDateFormatter: DateFormatter
     private let isoDateTimeFormatter: DateFormatter
+    private let isoFractionalFormatter: DateFormatter
 
     private init() {
         let config = URLSessionConfiguration.default
@@ -90,6 +96,13 @@ final class ASURSOClient {
         iso.locale = Locale(identifier: "en_US_POSIX")
         iso.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
         self.isoDateTimeFormatter = iso
+
+        let isoFrac = DateFormatter()
+        isoFrac.calendar = cal
+        isoFrac.timeZone = cal.timeZone
+        isoFrac.locale = Locale(identifier: "en_US_POSIX")
+        isoFrac.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS"
+        self.isoFractionalFormatter = isoFrac
     }
 
     // MARK: - Authenticated Request Helper
@@ -115,7 +128,8 @@ final class ASURSOClient {
         request.setValue(credentials.atToken, forHTTPHeaderField: "at")
         request.setValue(credentials.cookieHeader, forHTTPHeaderField: "Cookie")
         request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
-        request.setValue(base + "/", forHTTPHeaderField: "Referer")
+        request.setValue("\(base)/app/diary/studentdiary", forHTTPHeaderField: "Referer")
+        request.setValue("0.0.0", forHTTPHeaderField: "ver-front")
         request.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 16_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1",
             forHTTPHeaderField: "User-Agent"
@@ -159,7 +173,7 @@ final class ASURSOClient {
         }
     }
 
-    // MARK: - Bootstrap (studentId, yearId, assignmentTypes, server dates)
+    // MARK: - Bootstrap (studentId, schoolId, yearId, term bounds, assignmentTypes)
 
     func fetchBootstrap(credentials: ASURSOSessionCredentials) async throws -> ASURSOBootstrapInfo {
         var logs: [String] = []
@@ -199,10 +213,36 @@ final class ASURSOClient {
             credentials: credentials
         )
 
-        let resolvedYearId = contextResp?.schoolYearId ?? yearResp?.id ?? 0
-        logs.append("init: studentId=\(student.studentId), cur=\(initResp.currentStudentId ?? -1), totalStudents=\(students.count)")
-        logs.append("init.weekStart=\(initResp.weekStart ?? "nil"), ctxDate=\(contextResp?.currentDate ?? "nil")")
-        logs.append("year: ctxId=\(contextResp?.schoolYearId ?? -1), curId=\(yearResp?.id ?? -1), name=\(yearResp?.name ?? "nil"), range=\(yearResp?.startDate ?? "nil")..\(yearResp?.endDate ?? "nil")")
+        let dashboardResp = try? await perform(
+            ASURSODashboardResponse.self,
+            path: "student-diary/dashboard",
+            queryItems: [
+                URLQueryItem(name: "studentId", value: String(student.studentId)),
+                URLQueryItem(name: "version", value: "2")
+            ],
+            credentials: credentials
+        )
+
+        let resolvedSchoolId = contextResp?.schoolId
+            ?? contextResp?.organization?.id
+            ?? contextResp?.schoolyear?.schoolId
+            ?? yearResp?.schoolId
+
+        let resolvedYearId = contextResp?.schoolYearId
+            ?? contextResp?.schoolyear?.id
+            ?? yearResp?.id
+            ?? 0
+
+        let schoolName = contextResp?.organization?.name
+        let className = dashboardResp?.className ?? student.className ?? ""
+        let yearStart = parseAPIDate(contextResp?.schoolyear?.startDate ?? yearResp?.startDate)
+        let yearEnd = parseAPIDate(contextResp?.schoolyear?.endDate ?? yearResp?.endDate)
+        let termStart = parseAPIDate(dashboardResp?.termStartDate)
+        let termEnd = parseAPIDate(dashboardResp?.termEndDate)
+
+        logs.append("schoolId=\(resolvedSchoolId.map(String.init) ?? "nil"), org=\(schoolName ?? "nil"), class=\(className)")
+        logs.append("studentId=\(student.studentId), yearId=\(resolvedYearId) (\(contextResp?.schoolyear?.name ?? yearResp?.name ?? "?"))")
+        logs.append("term=\(dashboardResp?.termName ?? "nil") (\(dashboardResp?.termStartDate ?? "?")..\(dashboardResp?.termEndDate ?? "?"))")
 
         var typeMap: [Int: String] = [:]
         if let types = try? await perform(
@@ -219,11 +259,16 @@ final class ASURSOClient {
         return ASURSOBootstrapInfo(
             studentId: student.studentId,
             studentName: student.fullName ?? student.nickName ?? "Ученик",
-            className: student.className ?? "",
+            schoolId: resolvedSchoolId,
+            schoolName: schoolName,
+            className: className,
             yearId: resolvedYearId,
-            yearName: yearResp?.name,
-            yearStart: parseAPIDate(yearResp?.startDate),
-            yearEnd: parseAPIDate(yearResp?.endDate),
+            yearName: contextResp?.schoolyear?.name ?? yearResp?.name,
+            yearStart: yearStart,
+            yearEnd: yearEnd,
+            termName: dashboardResp?.termName,
+            termStart: termStart,
+            termEnd: termEnd,
             initWeekStart: parseAPIDate(initResp.weekStart),
             serverDate: parseAPIDate(contextResp?.currentDate),
             assignmentTypes: typeMap,
@@ -231,7 +276,7 @@ final class ASURSOClient {
         )
     }
 
-    // MARK: - Full Term Sync (multiple weeks)
+    // MARK: - Full Term Sync (with required schoolId!)
 
     func syncTerm(
         credentials: ASURSOSessionCredentials,
@@ -242,98 +287,80 @@ final class ASURSOClient {
         var logs = bootstrap.bootstrapLogs
         logs.append("types=\(bootstrap.assignmentTypes.count)")
 
-        // If we captured the exact working /webapi/student/diary URL from ASURSO's own WebView,
-        // preserve ALL its query parameters (studentId, yearId, vers, ringTime, schoolId, etc.)!
-        var baseQueryItems: [URLQueryItem] = []
-        var capturedAnchorDate: Date? = nil
-        var capturedSpanDays: Int = 6
-        var capturedWeekStartUsesISO = false
-        var diaryEndpointPath = "student/diary"
-
-        if let rawURLStr = credentials.capturedDiaryURL,
-           let comps = URLComponents(string: rawURLStr) {
-            if let range = comps.path.range(of: "/webapi/", options: .caseInsensitive) {
-                diaryEndpointPath = String(comps.path[range.upperBound...])
-            }
-            let items = comps.queryItems ?? []
-            baseQueryItems = items.filter {
-                let low = $0.name.lowercased()
-                return low != "weekstart" && low != "weekend"
-            }
-            if let ws = items.first(where: { $0.name.lowercased() == "weekstart" })?.value {
-                capturedWeekStartUsesISO = ws.contains("T")
-                capturedAnchorDate = parseAPIDate(ws)
-            }
-            if let ws = capturedAnchorDate,
-               let weStr = items.first(where: { $0.name.lowercased() == "weekend" })?.value,
-               let we = parseAPIDate(weStr) {
-                let diff = samaraCalendar.dateComponents([.day], from: ws, to: we).day ?? 6
-                if diff >= 4 && diff <= 7 {
-                    capturedSpanDays = diff
-                }
-            }
-            logs.append("capturedURL: path=\(diaryEndpointPath), query=\(comps.query ?? "")")
-        } else {
-            baseQueryItems = [
-                URLQueryItem(name: "studentId", value: String(bootstrap.studentId)),
-                URLQueryItem(name: "yearId", value: String(bootstrap.yearId)),
-                URLQueryItem(name: "withLaAssigns", value: "false")
-            ]
+        // Determine schoolId (REQUIRED by ASURSO NetSchool 5.61.1!)
+        var schoolId: Int? = bootstrap.schoolId
+        if schoolId == nil,
+           let rawURLStr = credentials.capturedDiaryURL,
+           let comps = URLComponents(string: rawURLStr),
+           let sStr = comps.queryItems?.first(where: { $0.name.lowercased() == "schoolid" })?.value,
+           let parsed = Int(sStr) {
+            schoolId = parsed
         }
 
-        // Pick the smartest anchor date:
-        // 1. Exact weekStart from captured working ASURSO request
-        // 2. ASURSO's own init.weekStart
-        // 3. serverDate from /webapi/context or device Date() clamped to school year
-        var anchorDate = capturedAnchorDate ?? bootstrap.initWeekStart ?? bootstrap.serverDate ?? Date()
+        // Determine anchor Monday (prefer server's initWeekStart or today within year bounds)
+        var anchorDate = bootstrap.initWeekStart ?? bootstrap.serverDate ?? Date()
         if let yStart = bootstrap.yearStart, let yEnd = bootstrap.yearEnd {
-            if anchorDate < yStart {
-                anchorDate = yStart
-            } else if anchorDate > yEnd {
-                anchorDate = yEnd
+            if anchorDate < yStart { anchorDate = yStart }
+            else if anchorDate > yEnd { anchorDate = yEnd }
+        }
+        let anchorMonday = mondayOfWeek(containing: anchorDate)
+
+        // Build week ranges covering the entire active term (from termStartDate through anchorMonday + weeksForward)
+        var startMonday = samaraCalendar.date(byAdding: .day, value: -weeksBack * 7, to: anchorMonday) ?? anchorMonday
+        if let tStart = bootstrap.termStart {
+            let termMonday = mondayOfWeek(containing: tStart)
+            if termMonday < startMonday {
+                startMonday = termMonday
+            } else {
+                // Include at least 1 extra week before termStart for full schedule context
+                startMonday = samaraCalendar.date(byAdding: .day, value: -7, to: termMonday) ?? termMonday
             }
         }
+        let endMonday = samaraCalendar.date(byAdding: .day, value: weeksForward * 7, to: anchorMonday) ?? anchorMonday
 
-        let anchorMonday = mondayOfWeek(containing: anchorDate)
-        logs.append("anchorMonday=\(apiDateFormatter.string(from: anchorMonday)) (span=\(capturedSpanDays)d)")
-
-        func formatWeekParam(_ d: Date) -> String {
-            let ymd = apiDateFormatter.string(from: d)
-            return capturedWeekStartUsesISO ? "\(ymd)T00:00:00" : ymd
+        var weekRanges: [(Date, Date)] = []
+        var cursor = startMonday
+        var safety = 0
+        while cursor <= endMonday && safety < 20 {
+            if let weekEnd = samaraCalendar.date(byAdding: .day, value: 6, to: cursor) {
+                weekRanges.append((cursor, weekEnd))
+            }
+            guard let next = samaraCalendar.date(byAdding: .day, value: 7, to: cursor) else { break }
+            cursor = next
+            safety += 1
         }
+
+        logs.append("fetching \(weekRanges.count) weeks with schoolId=\(schoolId.map(String.init) ?? "MISSING")")
 
         var rawResponses: [ASURSODiaryResponse] = []
 
-        // Always include the captured diary JSON directly if present so current week is 100% guaranteed
         if let capturedJSON = credentials.capturedDiaryJSON,
            let data = capturedJSON.data(using: .utf8),
            let decoded = try? JSONDecoder().decode(ASURSODiaryResponse.self, from: data),
            (decoded.weekDays?.count ?? 0) > 0 {
             rawResponses.append(decoded)
-            logs.append("imported captured JSON directly: days=\(decoded.weekDays?.count ?? 0)")
         }
 
-        var weekRanges: [(Date, Date)] = []
-        for offset in (-weeksBack)...weeksForward {
-            if let start = samaraCalendar.date(byAdding: .day, value: offset * 7, to: anchorMonday),
-               let end = samaraCalendar.date(byAdding: .day, value: capturedSpanDays, to: start) {
-                weekRanges.append((start, end))
-            }
-        }
-
-        // Fetch all weeks concurrently using the EXACT captured path & query parameters
+        // Fetch all weeks concurrently using schoolId + yearId + studentId + weekStart + weekEnd + withLaAssigns=true
         await withTaskGroup(of: (String, Result<ASURSODiaryResponse, Error>).self) { group in
             for (start, end) in weekRanges {
-                let startStr = formatWeekParam(start)
-                let endStr = formatWeekParam(end)
-                var q = baseQueryItems
+                let startStr = apiDateFormatter.string(from: start)
+                let endStr = apiDateFormatter.string(from: end)
+                var q: [URLQueryItem] = []
+                if let sid = schoolId {
+                    q.append(URLQueryItem(name: "schoolId", value: String(sid)))
+                }
+                q.append(URLQueryItem(name: "yearId", value: String(bootstrap.yearId)))
+                q.append(URLQueryItem(name: "studentId", value: String(bootstrap.studentId)))
                 q.append(URLQueryItem(name: "weekStart", value: startStr))
                 q.append(URLQueryItem(name: "weekEnd", value: endStr))
+                q.append(URLQueryItem(name: "withLaAssigns", value: "true"))
+
                 group.addTask {
                     do {
                         let resp = try await self.perform(
                             ASURSODiaryResponse.self,
-                            path: diaryEndpointPath,
+                            path: "student/diary",
                             queryItems: q,
                             credentials: credentials
                         )
@@ -354,31 +381,23 @@ final class ASURSOClient {
             }
         }
 
-        // Determine whether weights use x10 NetSchool scaling (10, 20, 30...)
-        var allRawWeights: [Double] = []
-        for resp in rawResponses {
-            for day in resp.weekDays ?? [] {
-                for lesson in day.lessons ?? [] {
-                    for assign in lesson.assignments ?? [] {
-                        if let w = assign.weight, w > 0 {
-                            allRawWeights.append(w)
-                        }
-                    }
-                }
-            }
-        }
-        let scaleByTen = GradeCalculator.usesTenScale(rawWeights: allRawWeights)
-
         var daysByKey: [String: ScheduleDay] = [:]
         var gradesById: [String: GradeItem] = [:]
         var homeworkById: [String: HomeworkItem] = [:]
         var bellsByNumber: [Int: (String, String)] = [:]
-        var latestTermName: String? = nil
+        var resolvedTermName: String? = bootstrap.termName
+        var resolvedClassName: String = bootstrap.className
 
         for resp in rawResponses {
-            if let t = resp.termName, !t.isEmpty {
-                latestTermName = t
+            if resolvedTermName == nil, let t = resp.termName, !t.isEmpty {
+                resolvedTermName = t
             }
+            if resolvedClassName.isEmpty, let c = resp.className, !c.isEmpty {
+                resolvedClassName = c
+            }
+        }
+
+        for resp in rawResponses {
             for dayDTO in resp.weekDays ?? [] {
                 guard let dayDate = parseAPIDate(dayDTO.date) else { continue }
                 var lessonItems: [LessonItem] = []
@@ -390,7 +409,7 @@ final class ASURSOClient {
                     let subject = (lessonDTO.subjectName ?? "Предмет").trimmingCharacters(in: .whitespacesAndNewlines)
                     let room = (lessonDTO.room ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-                    if !startStr.isEmpty && !endStr.isEmpty {
+                    if lessonNum >= 1 && !startStr.isEmpty && !endStr.isEmpty {
                         bellsByNumber[lessonNum] = (startStr, endStr)
                     }
 
@@ -404,8 +423,8 @@ final class ASURSOClient {
                             ?? Self.fallbackTypeName(for: assign.typeId)
                         let title = (assign.assignmentName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         let dueDate = parseAPIDate(assign.dueDate) ?? dayDate
-                        let rawWeight = assign.weight ?? (scaleByTen ? 10.0 : 1.0)
-                        let normWeight = GradeCalculator.normalizeWeight(rawWeight, scaleByTen: scaleByTen)
+                        let rawWeight = assign.weight ?? 1.0
+                        let gradedAt = parseTimestamp(assign.mark?.modifyDate)
                         let baseId = assign.id.map(String.init) ?? "\(ScheduleDay.dayKey(for: dayDate))-\(lessonNum)-\(title.hashValue)"
 
                         let isHomework = typeName.localizedCaseInsensitiveContains("домашн") || assign.typeId == 3
@@ -417,7 +436,7 @@ final class ASURSOClient {
                                 title: title,
                                 assignmentType: typeName,
                                 dueDate: dueDate,
-                                weight: normWeight,
+                                weight: rawWeight,
                                 hasAttachments: false,
                                 isDuty: assign.mark?.dutyMark ?? false
                             )
@@ -432,8 +451,9 @@ final class ASURSOClient {
                                 subject: subject,
                                 value: markVal,
                                 rawWeight: rawWeight,
-                                displayWeight: normWeight,
+                                displayWeight: rawWeight,
                                 date: dueDate,
+                                gradedAt: gradedAt,
                                 assignmentType: typeName,
                                 assignmentTitle: title.isEmpty ? typeName : title,
                                 comment: assign.markComment?.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
@@ -442,7 +462,20 @@ final class ASURSOClient {
                                 termName: resp.termName
                             )
                             lessonGrades.append(grade)
-                            gradesById[grade.id] = grade
+
+                            // Only include grades from the active term in the term GPA list!
+                            let inCurrentTerm: Bool
+                            if let tStart = bootstrap.termStart, let tEnd = bootstrap.termEnd {
+                                inCurrentTerm = (dueDate >= tStart && dueDate <= tEnd)
+                            } else if let targetTerm = resolvedTermName, let rTerm = resp.termName {
+                                inCurrentTerm = (rTerm == targetTerm)
+                            } else {
+                                inCurrentTerm = true
+                            }
+
+                            if inCurrentTerm {
+                                gradesById[grade.id] = grade
+                            }
                         }
                     }
 
@@ -469,20 +502,27 @@ final class ASURSOClient {
         }
 
         let sortedDays = daysByKey.values.sorted { $0.date < $1.date }
-        let sortedGrades = gradesById.values.sorted { $0.date > $1.date }
+        let sortedGrades = gradesById.values.sorted { ($0.gradedAt ?? $0.date) > ($1.gradedAt ?? $1.date) }
         let sortedHW = homeworkById.values.sorted { $0.dueDate < $1.dueDate }
         let detectedBells = bellsByNumber.keys.sorted().compactMap { num -> BellSlot? in
             guard let pair = bellsByNumber[num] else { return nil }
             return BellSlot(number: num, startTime: pair.0, endTime: pair.1)
         }
 
-        logs.append("Parsed days=\(sortedDays.count), grades=\(sortedGrades.count), hw=\(sortedHW.count), bells=\(detectedBells.count), scale10=\(scaleByTen)")
+        let fullClassLabel: String
+        if !resolvedClassName.isEmpty, let org = bootstrap.schoolName, !org.isEmpty {
+            fullClassLabel = "\(resolvedClassName) • \(org)"
+        } else {
+            fullClassLabel = resolvedClassName.isEmpty ? (bootstrap.schoolName ?? "") : resolvedClassName
+        }
+
+        logs.append("OK days=\(sortedDays.count), termGrades=\(sortedGrades.count), hw=\(sortedHW.count), bells=\(detectedBells.count)")
 
         return ASURSOSyncResult(
             studentId: bootstrap.studentId,
             studentName: bootstrap.studentName,
-            className: bootstrap.className,
-            termName: latestTermName,
+            className: fullClassLabel,
+            termName: resolvedTermName,
             days: sortedDays,
             grades: sortedGrades,
             homework: sortedHW,
@@ -533,11 +573,19 @@ final class ASURSOClient {
 
     private func parseAPIDate(_ str: String?) -> Date? {
         guard let str = str, !str.isEmpty else { return nil }
-        if let d = isoDateTimeFormatter.date(from: str) { return d }
         let prefix = String(str.prefix(10))
         if let d = apiDateFormatter.date(from: prefix) { return d }
         if let d = ruDateFormatter.date(from: prefix) { return d }
+        if let d = isoDateTimeFormatter.date(from: str) { return d }
         return nil
+    }
+
+    private func parseTimestamp(_ str: String?) -> Date? {
+        guard let str = str, !str.isEmpty else { return nil }
+        if let d = isoFractionalFormatter.date(from: str) { return d }
+        let trimmed = String(str.prefix(19))
+        if let d = isoDateTimeFormatter.date(from: trimmed) { return d }
+        return parseAPIDate(str)
     }
 
     private func cleanTime(_ raw: String?) -> String {
@@ -557,6 +605,7 @@ final class ASURSOClient {
         case 4: return "Контрольная работа"
         case 5: return "Самостоятельная работа"
         case 10: return "Ответ на уроке"
+        case 11: return "Сочинение"
         case 16: return "Диктант"
         default: return "Работа на уроке"
         }

@@ -143,7 +143,7 @@ final class DiaryStore: ObservableObject {
             snapshot.homework = result.homework
             snapshot.lastUpdated = Date()
 
-            // Auto-populate bell schedule on first sync if bells came from ASURSO
+            // Auto-populate bell schedule from real ASURSO lesson times when first syncing
             if !result.detectedBells.isEmpty && !hadBaseline {
                 snapshot.bells = result.detectedBells
             }
