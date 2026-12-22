@@ -28,10 +28,17 @@ struct ASURSOBootstrapInfo {
     let studentName: String
     let className: String
     let yearId: Int
+    let yearName: String?
+    let yearStart: Date?
+    let yearEnd: Date?
+    let initWeekStart: Date?
+    let serverDate: Date?
     let assignmentTypes: [Int: String]
+    let bootstrapLogs: [String]
 }
 
 struct ASURSOSyncResult {
+    let studentId: Int
     let studentName: String
     let className: String
     let termName: String?
@@ -48,6 +55,7 @@ final class ASURSOClient {
     private let session: URLSession
     private let samaraCalendar: Calendar
     private let apiDateFormatter: DateFormatter
+    private let ruDateFormatter: DateFormatter
     private let isoDateTimeFormatter: DateFormatter
 
     private init() {
@@ -68,6 +76,13 @@ final class ASURSOClient {
         df.locale = Locale(identifier: "en_US_POSIX")
         df.dateFormat = "yyyy-MM-dd"
         self.apiDateFormatter = df
+
+        let ru = DateFormatter()
+        ru.calendar = cal
+        ru.timeZone = cal.timeZone
+        ru.locale = Locale(identifier: "en_US_POSIX")
+        ru.dateFormat = "dd.MM.yyyy"
+        self.ruDateFormatter = ru
 
         let iso = DateFormatter()
         iso.calendar = cal
@@ -108,12 +123,11 @@ final class ASURSOClient {
         return request
     }
 
-    private func perform<T: Decodable>(
-        _ type: T.Type,
+    private func performRaw(
         path: String,
         queryItems: [URLQueryItem] = [],
         credentials: ASURSOSessionCredentials
-    ) async throws -> T {
+    ) async throws -> (Data, HTTPURLResponse) {
         let request = try makeRequest(path: path, queryItems: queryItems, credentials: credentials)
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -127,7 +141,16 @@ final class ASURSOClient {
             let preview = String(data: data.prefix(200), encoding: .utf8) ?? ""
             throw ASURSOError.httpError(http.statusCode, preview)
         }
+        return (data, http)
+    }
 
+    private func perform<T: Decodable>(
+        _ type: T.Type,
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        credentials: ASURSOSessionCredentials
+    ) async throws -> T {
+        let (data, _) = try await performRaw(path: path, queryItems: queryItems, credentials: credentials)
         do {
             return try JSONDecoder().decode(T.self, from: data)
         } catch {
@@ -136,9 +159,10 @@ final class ASURSOClient {
         }
     }
 
-    // MARK: - Bootstrap (studentId, yearId, assignmentTypes)
+    // MARK: - Bootstrap (studentId, yearId, assignmentTypes, server dates)
 
     func fetchBootstrap(credentials: ASURSOSessionCredentials) async throws -> ASURSOBootstrapInfo {
+        var logs: [String] = []
         let initResp = try await perform(
             ASURSODiaryInitResponse.self,
             path: "student/diary/init",
@@ -163,11 +187,22 @@ final class ASURSOClient {
             throw ASURSOError.decodingError("В ответе diary/init нет списка учеников")
         }
 
-        let yearResp = try await perform(
+        let contextResp = try? await perform(
+            ASURSOContextResponse.self,
+            path: "context",
+            credentials: credentials
+        )
+
+        let yearResp = try? await perform(
             ASURSOYearResponse.self,
             path: "years/current",
             credentials: credentials
         )
+
+        let resolvedYearId = contextResp?.schoolYearId ?? yearResp?.id ?? 0
+        logs.append("init: studentId=\(student.studentId), cur=\(initResp.currentStudentId ?? -1), totalStudents=\(students.count)")
+        logs.append("init.weekStart=\(initResp.weekStart ?? "nil"), ctxDate=\(contextResp?.currentDate ?? "nil")")
+        logs.append("year: ctxId=\(contextResp?.schoolYearId ?? -1), curId=\(yearResp?.id ?? -1), name=\(yearResp?.name ?? "nil"), range=\(yearResp?.startDate ?? "nil")..\(yearResp?.endDate ?? "nil")")
 
         var typeMap: [Int: String] = [:]
         if let types = try? await perform(
@@ -183,10 +218,16 @@ final class ASURSOClient {
 
         return ASURSOBootstrapInfo(
             studentId: student.studentId,
-            studentName: student.nickName ?? "Ученик",
+            studentName: student.fullName ?? student.nickName ?? "Ученик",
             className: student.className ?? "",
-            yearId: yearResp.id,
-            assignmentTypes: typeMap
+            yearId: resolvedYearId,
+            yearName: yearResp?.name,
+            yearStart: parseAPIDate(yearResp?.startDate),
+            yearEnd: parseAPIDate(yearResp?.endDate),
+            initWeekStart: parseAPIDate(initResp.weekStart),
+            serverDate: parseAPIDate(contextResp?.currentDate),
+            assignmentTypes: typeMap,
+            bootstrapLogs: logs
         )
     }
 
@@ -197,43 +238,112 @@ final class ASURSOClient {
         weeksBack: Int = 9,
         weeksForward: Int = 1
     ) async throws -> ASURSOSyncResult {
-        var logs: [String] = []
         let bootstrap = try await fetchBootstrap(credentials: credentials)
-        logs.append("OK init: studentId=\(bootstrap.studentId), yearId=\(bootstrap.yearId), types=\(bootstrap.assignmentTypes.count)")
+        var logs = bootstrap.bootstrapLogs
+        logs.append("types=\(bootstrap.assignmentTypes.count)")
 
-        let today = Date()
-        let currentMonday = mondayOfWeek(containing: today)
+        // Pick the smartest anchor date:
+        // 1. Prefer ASURSO's own init.weekStart (immune to device clock mismatch!)
+        // 2. Otherwise serverDate from /webapi/context
+        // 3. Otherwise today clamped inside [yearStart, yearEnd]
+        var anchorDate = bootstrap.initWeekStart ?? bootstrap.serverDate ?? Date()
+        if let yStart = bootstrap.yearStart, let yEnd = bootstrap.yearEnd {
+            if anchorDate < yStart {
+                anchorDate = yStart
+            } else if anchorDate > yEnd {
+                anchorDate = yEnd
+            }
+        }
+
+        let anchorMonday = mondayOfWeek(containing: anchorDate)
+        logs.append("anchorMonday=\(apiDateFormatter.string(from: anchorMonday)) (deviceToday=\(apiDateFormatter.string(from: Date())))")
+
+        // Probe the anchor week first and inspect raw response if empty
+        let probeStart = apiDateFormatter.string(from: anchorMonday)
+        let probeEndDate = samaraCalendar.date(byAdding: .day, value: 6, to: anchorMonday) ?? anchorMonday
+        let probeEnd = apiDateFormatter.string(from: probeEndDate)
+
+        var useWithLaAssigns = false
+        let (probeData, _) = try await performRaw(
+            path: "student/diary",
+            queryItems: [
+                URLQueryItem(name: "studentId", value: String(bootstrap.studentId)),
+                URLQueryItem(name: "yearId", value: String(bootstrap.yearId)),
+                URLQueryItem(name: "weekStart", value: probeStart),
+                URLQueryItem(name: "weekEnd", value: probeEnd),
+                URLQueryItem(name: "withLaAssigns", value: "false")
+            ],
+            credentials: credentials
+        )
+        let probeResp = try? JSONDecoder().decode(ASURSODiaryResponse.self, from: probeData)
+        let probeDaysCount = probeResp?.weekDays?.count ?? 0
+        logs.append("probe(\(probeStart)..\(probeEnd), la=false): days=\(probeDaysCount), bytes=\(probeData.count)")
+
+        if probeDaysCount == 0 {
+            let rawPreview = String(data: probeData.prefix(380), encoding: .utf8) ?? "<binary>"
+            logs.append("RAW probe: \(rawPreview)")
+            // Also try withLaAssigns=true just in case
+            if let (laData, _) = try? await performRaw(
+                path: "student/diary",
+                queryItems: [
+                    URLQueryItem(name: "studentId", value: String(bootstrap.studentId)),
+                    URLQueryItem(name: "yearId", value: String(bootstrap.yearId)),
+                    URLQueryItem(name: "weekStart", value: probeStart),
+                    URLQueryItem(name: "weekEnd", value: probeEnd),
+                    URLQueryItem(name: "withLaAssigns", value: "true")
+                ],
+                credentials: credentials
+            ),
+               let laResp = try? JSONDecoder().decode(ASURSODiaryResponse.self, from: laData),
+               (laResp.weekDays?.count ?? 0) > 0 {
+                useWithLaAssigns = true
+                logs.append("probe(la=true) succeeded with days=\(laResp.weekDays?.count ?? 0)")
+            }
+        }
 
         var weekRanges: [(Date, Date)] = []
         for offset in (-weeksBack)...weeksForward {
-            if let start = samaraCalendar.date(byAdding: .day, value: offset * 7, to: currentMonday),
+            if let start = samaraCalendar.date(byAdding: .day, value: offset * 7, to: anchorMonday),
                let end = samaraCalendar.date(byAdding: .day, value: 6, to: start) {
                 weekRanges.append((start, end))
             }
         }
 
+        // Fetch weeks concurrently for snappy loading
         var rawResponses: [ASURSODiaryResponse] = []
-        for (start, end) in weekRanges {
-            let startStr = apiDateFormatter.string(from: start)
-            let endStr = apiDateFormatter.string(from: end)
-            do {
-                let weekResp = try await perform(
-                    ASURSODiaryResponse.self,
-                    path: "student/diary",
-                    queryItems: [
-                        URLQueryItem(name: "studentId", value: String(bootstrap.studentId)),
-                        URLQueryItem(name: "yearId", value: String(bootstrap.yearId)),
-                        URLQueryItem(name: "weekStart", value: startStr),
-                        URLQueryItem(name: "weekEnd", value: endStr),
-                        URLQueryItem(name: "withLaAssigns", value: "true")
-                    ],
-                    credentials: credentials
-                )
-                rawResponses.append(weekResp)
-            } catch ASURSOError.sessionExpired {
-                throw ASURSOError.sessionExpired
-            } catch {
-                logs.append("WARN week \(startStr): \(error.localizedDescription)")
+        let laFlag = useWithLaAssigns ? "true" : "false"
+        await withTaskGroup(of: (String, Result<ASURSODiaryResponse, Error>).self) { group in
+            for (start, end) in weekRanges {
+                let startStr = apiDateFormatter.string(from: start)
+                let endStr = apiDateFormatter.string(from: end)
+                group.addTask {
+                    do {
+                        let resp = try await self.perform(
+                            ASURSODiaryResponse.self,
+                            path: "student/diary",
+                            queryItems: [
+                                URLQueryItem(name: "studentId", value: String(bootstrap.studentId)),
+                                URLQueryItem(name: "yearId", value: String(bootstrap.yearId)),
+                                URLQueryItem(name: "weekStart", value: startStr),
+                                URLQueryItem(name: "weekEnd", value: endStr),
+                                URLQueryItem(name: "withLaAssigns", value: laFlag)
+                            ],
+                            credentials: credentials
+                        )
+                        return (startStr, .success(resp))
+                    } catch {
+                        return (startStr, .failure(error))
+                    }
+                }
+            }
+
+            for await (weekStr, result) in group {
+                switch result {
+                case .success(let resp):
+                    rawResponses.append(resp)
+                case .failure(let err):
+                    logs.append("WARN \(weekStr): \(err.localizedDescription)")
+                }
             }
         }
 
@@ -251,7 +361,6 @@ final class ASURSOClient {
             }
         }
         let scaleByTen = GradeCalculator.usesTenScale(rawWeights: allRawWeights)
-        logs.append("Loaded \(rawResponses.count) weeks, weightScaleByTen=\(scaleByTen)")
 
         var daysByKey: [String: ScheduleDay] = [:]
         var gradesById: [String: GradeItem] = [:]
@@ -360,9 +469,10 @@ final class ASURSOClient {
             return BellSlot(number: num, startTime: pair.0, endTime: pair.1)
         }
 
-        logs.append("Parsed days=\(sortedDays.count), grades=\(sortedGrades.count), hw=\(sortedHW.count), bells=\(detectedBells.count)")
+        logs.append("Parsed days=\(sortedDays.count), grades=\(sortedGrades.count), hw=\(sortedHW.count), bells=\(detectedBells.count), scale10=\(scaleByTen)")
 
         return ASURSOSyncResult(
+            studentId: bootstrap.studentId,
             studentName: bootstrap.studentName,
             className: bootstrap.className,
             termName: latestTermName,
@@ -418,7 +528,9 @@ final class ASURSOClient {
         guard let str = str, !str.isEmpty else { return nil }
         if let d = isoDateTimeFormatter.date(from: str) { return d }
         let prefix = String(str.prefix(10))
-        return apiDateFormatter.date(from: prefix)
+        if let d = apiDateFormatter.date(from: prefix) { return d }
+        if let d = ruDateFormatter.date(from: prefix) { return d }
+        return nil
     }
 
     private func cleanTime(_ raw: String?) -> String {

@@ -235,6 +235,11 @@ struct BellsAndSettingsView: View {
                     }
                     .navigationTitle("Диагностика АСУ РСО")
                     .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Копировать") {
+                                UIPasteboard.general.string = store.diagnosticsLog.joined(separator: "\n")
+                            }
+                        }
                         ToolbarItem(placement: .confirmationAction) {
                             Button("Закрыть") { showDiagnostics = false }
                         }

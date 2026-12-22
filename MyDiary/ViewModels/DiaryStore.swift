@@ -134,6 +134,7 @@ final class DiaryStore: ObservableObject {
                 }
             }
 
+            snapshot.studentId = result.studentId
             snapshot.studentName = result.studentName
             snapshot.className = result.className
             snapshot.termName = result.termName

@@ -106,6 +106,10 @@ struct ScheduleView: View {
             }
             .onAppear {
                 selectTodayIndex()
+                jumpToLatestAvailableWeekIfNeeded()
+            }
+            .onChange(of: store.snapshot.days.count) { _ in
+                jumpToLatestAvailableWeekIfNeeded()
             }
             .onReceive(timer) { tick in
                 now = tick
@@ -205,6 +209,26 @@ struct ScheduleView: View {
         } else {
             selectedDayIndex = 0
         }
+    }
+
+    private func jumpToLatestAvailableWeekIfNeeded() {
+        let currentKeys = Set(weekDates.map { ScheduleDay.dayKey(for: $0) })
+        let hasLessonsThisWeek = store.snapshot.days.contains { currentKeys.contains($0.id) && !$0.lessons.isEmpty }
+        guard !hasLessonsThisWeek,
+              let latestDay = store.snapshot.days.last(where: { !$0.lessons.isEmpty }) else {
+            return
+        }
+        let today = calendar.startOfDay(for: Date())
+        let todayComps = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: today)
+        let thisMonday = calendar.date(from: todayComps) ?? today
+
+        let targetComps = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: latestDay.date)
+        let targetMonday = calendar.date(from: targetComps) ?? latestDay.date
+
+        let diffDays = calendar.dateComponents([.day], from: thisMonday, to: targetMonday).day ?? 0
+        weekOffset = diffDays / 7
+        let wd = calendar.component(.weekday, from: latestDay.date)
+        selectedDayIndex = (wd >= 2 && wd <= 7) ? (wd - 2) : 0
     }
 
     private var currentBellStatus: LiveBellInfo? {

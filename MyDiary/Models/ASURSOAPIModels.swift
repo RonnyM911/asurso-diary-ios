@@ -6,14 +6,23 @@ struct ASURSODiaryInitResponse: Decodable {
     let students: [ASURSOStudentDTO]?
     let currentStudentId: Int?
     let weekStart: String?
+    let weekEnd: String?
     let yaClass: Bool?
 }
 
 struct ASURSOStudentDTO: Decodable {
     let studentId: Int
     let nickName: String?
+    let fullName: String?
     let className: String?
     let classId: Int?
+}
+
+struct ASURSOContextResponse: Decodable {
+    let schoolYearId: Int?
+    let schoolId: Int?
+    let userId: Int?
+    let currentDate: String?
 }
 
 struct ASURSOYearResponse: Decodable {
