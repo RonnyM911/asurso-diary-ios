@@ -6,7 +6,7 @@ struct ASURSOLoginSheet: View {
     let baseURL: String
     let onCredentialsCaptured: (ASURSOSessionCredentials) -> Void
 
-    @State private var statusText: String = "Войдите в АСУ РСО через Госуслуги"
+    @State private var statusText: String = "Выберите «лицей № 16» (БЕЗ «ДО») и войдите"
     @State private var isLoading: Bool = true
     @State private var triggerManualCheck: Bool = false
     @State private var triggerReload: Bool = false
@@ -83,51 +83,68 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
         config.websiteDataStore = .default()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
-        // Inject JS interceptor at document start to capture ASURSO `at` header from XHR/fetch/storage
+        // Inject JS interceptor at document start to capture ASURSO `at` token ONLY once inside the actual school portal
+        // (never prematurely on the organization selector / ESIA login screen).
         let interceptorJS = """
         (function() {
             if (window.__myDiaryHooked) return;
             window.__myDiaryHooked = true;
+            window.__myDiaryLatestAT = null;
 
-            function reportToken(val) {
+            function isInsideSchoolApp(reqUrl) {
+                const href = (window.location.href || '').toLowerCase();
+                const u = (reqUrl || '').toLowerCase();
+                if (href.includes('/angular/school/') || href.includes('/student/')) return true;
+                if (u.includes('/webapi/student/') || u.includes('/webapi/context') || u.includes('/webapi/years/')) return true;
+                return false;
+            }
+
+            function reportToken(val, reqUrl, force) {
                 if (typeof val === 'string' && val.length >= 6) {
-                    try {
-                        window.webkit.messageHandlers.asursoAuth.postMessage({ type: 'at', token: val });
-                    } catch (e) {}
+                    window.__myDiaryLatestAT = val;
+                    if (force || isInsideSchoolApp(reqUrl)) {
+                        try {
+                            window.webkit.messageHandlers.asursoAuth.postMessage({
+                                type: 'at',
+                                token: val,
+                                url: window.location.href || '',
+                                reqUrl: reqUrl || ''
+                            });
+                        } catch (e) {}
+                    }
                 }
             }
 
-            // 1. Intercept XMLHttpRequest.setRequestHeader('at', ...)
-            const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-            XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
-                if (typeof name === 'string' && name.toLowerCase() === 'at') {
-                    reportToken(String(value));
-                }
-                return origSetHeader.apply(this, arguments);
-            };
-
-            // 2. Intercept XMLHttpRequest.open for ?at= query params
             const origOpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function(method, url) {
+                this.__myDiaryUrl = String(url || '');
                 try {
-                    const u = new URL(url, window.location.origin);
+                    const u = new URL(this.__myDiaryUrl, window.location.origin);
                     const atParam = u.searchParams.get('at');
-                    if (atParam) reportToken(atParam);
+                    if (atParam) reportToken(atParam, this.__myDiaryUrl, false);
                 } catch (e) {}
                 return origOpen.apply(this, arguments);
             };
 
-            // 3. Intercept fetch headers
+            const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+            XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
+                if (typeof name === 'string' && name.toLowerCase() === 'at') {
+                    reportToken(String(value), this.__myDiaryUrl || '', false);
+                }
+                return origSetHeader.apply(this, arguments);
+            };
+
             const origFetch = window.fetch;
             window.fetch = function(input, init) {
+                const reqUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
                 try {
                     if (init && init.headers) {
                         if (init.headers instanceof Headers) {
                             const v = init.headers.get('at');
-                            if (v) reportToken(v);
+                            if (v) reportToken(v, reqUrl, false);
                         } else if (typeof init.headers === 'object') {
                             for (const k of Object.keys(init.headers)) {
-                                if (k.toLowerCase() === 'at') reportToken(String(init.headers[k]));
+                                if (k.toLowerCase() === 'at') reportToken(String(init.headers[k]), reqUrl, false);
                             }
                         }
                     }
@@ -135,8 +152,11 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
                 return origFetch.apply(this, arguments);
             };
 
-            // 4. Scan sessionStorage / localStorage helper
-            window.__myDiaryScanStorage = function() {
+            window.__myDiaryScanStorage = function(force) {
+                if (window.__myDiaryLatestAT && (force || isInsideSchoolApp(''))) {
+                    reportToken(window.__myDiaryLatestAT, '', true);
+                    return window.__myDiaryLatestAT;
+                }
                 const stores = [window.sessionStorage, window.localStorage];
                 for (const st of stores) {
                     if (!st) continue;
@@ -144,14 +164,16 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
                         const key = st.key(i);
                         const val = st.getItem(key) || '';
                         if (key && key.toLowerCase() === 'at' && val.length >= 6) {
-                            reportToken(val);
-                            return val;
+                            if (force || isInsideSchoolApp('')) {
+                                reportToken(val, '', true);
+                                return val;
+                            }
                         }
                         if (val.includes('"at"')) {
                             try {
                                 const parsed = JSON.parse(val);
-                                if (parsed && parsed.at) {
-                                    reportToken(String(parsed.at));
+                                if (parsed && parsed.at && (force || isInsideSchoolApp(''))) {
+                                    reportToken(String(parsed.at), '', true);
                                     return String(parsed.at);
                                 }
                             } catch (e) {}
@@ -177,9 +199,24 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         context.coordinator.webView = webView
 
-        if let url = URL(string: baseURL) {
-            webView.load(URLRequest(url: url))
+        // Clear only asurso.ru cookies so user can pick the right organization (NOT "(ДО)")
+        // while keeping gosuslugi.ru cookies intact for quick re-login.
+        let targetHost = URL(string: baseURL)?.host?.lowercased() ?? "asurso.ru"
+        config.websiteDataStore.httpCookieStore.getAllCookies { cookies in
+            let group = DispatchGroup()
+            for cookie in cookies where cookie.domain.lowercased().contains(targetHost) {
+                group.enter()
+                config.websiteDataStore.httpCookieStore.delete(cookie) {
+                    group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                if let url = URL(string: baseURL) {
+                    webView.load(URLRequest(url: url))
+                }
+            }
         }
+
         return webView
     }
 
@@ -227,12 +264,12 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
 
         func tryManualCapture() {
             guard let webView = webView else { return }
-            webView.evaluateJavaScript("window.__myDiaryScanStorage ? window.__myDiaryScanStorage() : null;") { [weak self] result, _ in
+            webView.evaluateJavaScript("window.__myDiaryScanStorage ? window.__myDiaryScanStorage(true) : null;") { [weak self] result, _ in
                 if let token = result as? String, !token.isEmpty {
                     self?.finalizeCapture(atToken: token)
                 } else {
                     DispatchQueue.main.async {
-                        self?.parent.statusText = "Откройте страницу «Дневник» внутри АСУ РСО, чтобы приложение подхватило сессию."
+                        self?.parent.statusText = "Выберите школу (БЕЗ «ДО») и откройте раздел «Дневник», затем нажмите «Готово»."
                     }
                 }
             }
@@ -250,7 +287,6 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
                 }
                 let cookieHeader = relevant.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
 
-                // Wait until we have at least one ASURSO cookie (usually ESRNSec / NSSESSIONID)
                 guard !cookieHeader.isEmpty else { return }
                 self.didCapture = true
 
@@ -261,13 +297,11 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
                     capturedAt: Date()
                 )
                 DispatchQueue.main.async {
-                    self.parent.statusText = "Сессия получена! Загружаю дневник..."
+                    self.parent.statusText = "Сессия школы получена! Загружаю оценки..."
                     self.parent.onCaptured(creds)
                 }
             }
         }
-
-        // MARK: - WKNavigationDelegate
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             DispatchQueue.main.async {
@@ -281,19 +315,18 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             DispatchQueue.main.async {
                 self.parent.isLoading = false
-                if let host = webView.url?.host {
-                    if host.contains("gosuslugi") {
-                        self.parent.statusText = "Авторизация через Госуслуги..."
-                    } else {
-                        self.parent.statusText = "Войдите и дождитесь открытия дневника"
-                    }
+                let urlStr = (webView.url?.absoluteString ?? "").lowercased()
+                if urlStr.contains("gosuslugi") {
+                    self.parent.statusText = "Войдите через Госуслуги..."
+                } else if urlStr.contains("/angular/school/") {
+                    self.parent.statusText = "Школа открылась — подхватываю сессию..."
+                } else {
+                    self.parent.statusText = "Выберите «лицей № 16» (БЕЗ «ДО») и нажмите Войти"
                 }
             }
-            // Also scan storage right after page finish
-            webView.evaluateJavaScript("window.__myDiaryScanStorage ? window.__myDiaryScanStorage() : null;", completionHandler: nil)
+            webView.evaluateJavaScript("window.__myDiaryScanStorage ? window.__myDiaryScanStorage(false) : null;", completionHandler: nil)
         }
 
-        // Handle target="_blank" popups (Gosuslugi sometimes opens in new tab)
         func webView(
             _ webView: WKWebView,
             createWebViewWith configuration: WKWebViewConfiguration,
