@@ -13,11 +13,14 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (prebuilt binary)
+        run: |
+          curl -sSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o xcodegen.zip
+          unzip -q xcodegen.zip -d xcodegen_bin
+          chmod +x xcodegen_bin/xcodegen/bin/xcodegen
 
       - name: Generate Xcode project
-        run: xcodegen generate
+        run: ./xcodegen_bin/xcodegen/bin/xcodegen generate
 
       - name: Build MyDiary.app (unsigned for AltStore)
         run: |
