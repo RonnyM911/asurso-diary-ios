@@ -242,11 +242,50 @@ final class ASURSOClient {
         var logs = bootstrap.bootstrapLogs
         logs.append("types=\(bootstrap.assignmentTypes.count)")
 
+        // If we captured the exact working /webapi/student/diary URL from ASURSO's own WebView,
+        // preserve ALL its query parameters (studentId, yearId, vers, ringTime, schoolId, etc.)!
+        var baseQueryItems: [URLQueryItem] = []
+        var capturedAnchorDate: Date? = nil
+        var capturedSpanDays: Int = 6
+        var capturedWeekStartUsesISO = false
+        var diaryEndpointPath = "student/diary"
+
+        if let rawURLStr = credentials.capturedDiaryURL,
+           let comps = URLComponents(string: rawURLStr) {
+            if let range = comps.path.range(of: "/webapi/", options: .caseInsensitive) {
+                diaryEndpointPath = String(comps.path[range.upperBound...])
+            }
+            let items = comps.queryItems ?? []
+            baseQueryItems = items.filter {
+                let low = $0.name.lowercased()
+                return low != "weekstart" && low != "weekend"
+            }
+            if let ws = items.first(where: { $0.name.lowercased() == "weekstart" })?.value {
+                capturedWeekStartUsesISO = ws.contains("T")
+                capturedAnchorDate = parseAPIDate(ws)
+            }
+            if let ws = capturedAnchorDate,
+               let weStr = items.first(where: { $0.name.lowercased() == "weekend" })?.value,
+               let we = parseAPIDate(weStr) {
+                let diff = samaraCalendar.dateComponents([.day], from: ws, to: we).day ?? 6
+                if diff >= 4 && diff <= 7 {
+                    capturedSpanDays = diff
+                }
+            }
+            logs.append("capturedURL: path=\(diaryEndpointPath), query=\(comps.query ?? "")")
+        } else {
+            baseQueryItems = [
+                URLQueryItem(name: "studentId", value: String(bootstrap.studentId)),
+                URLQueryItem(name: "yearId", value: String(bootstrap.yearId)),
+                URLQueryItem(name: "withLaAssigns", value: "false")
+            ]
+        }
+
         // Pick the smartest anchor date:
-        // 1. Prefer ASURSO's own init.weekStart (immune to device clock mismatch!)
-        // 2. Otherwise serverDate from /webapi/context
-        // 3. Otherwise today clamped inside [yearStart, yearEnd]
-        var anchorDate = bootstrap.initWeekStart ?? bootstrap.serverDate ?? Date()
+        // 1. Exact weekStart from captured working ASURSO request
+        // 2. ASURSO's own init.weekStart
+        // 3. serverDate from /webapi/context or device Date() clamped to school year
+        var anchorDate = capturedAnchorDate ?? bootstrap.initWeekStart ?? bootstrap.serverDate ?? Date()
         if let yStart = bootstrap.yearStart, let yEnd = bootstrap.yearEnd {
             if anchorDate < yStart {
                 anchorDate = yStart
@@ -256,78 +295,46 @@ final class ASURSOClient {
         }
 
         let anchorMonday = mondayOfWeek(containing: anchorDate)
-        logs.append("anchorMonday=\(apiDateFormatter.string(from: anchorMonday)) (deviceToday=\(apiDateFormatter.string(from: Date())))")
+        logs.append("anchorMonday=\(apiDateFormatter.string(from: anchorMonday)) (span=\(capturedSpanDays)d)")
 
-        // Probe the anchor week first and inspect raw response if empty
-        let probeStart = apiDateFormatter.string(from: anchorMonday)
-        let probeEndDate = samaraCalendar.date(byAdding: .day, value: 6, to: anchorMonday) ?? anchorMonday
-        let probeEnd = apiDateFormatter.string(from: probeEndDate)
+        func formatWeekParam(_ d: Date) -> String {
+            let ymd = apiDateFormatter.string(from: d)
+            return capturedWeekStartUsesISO ? "\(ymd)T00:00:00" : ymd
+        }
 
-        var useWithLaAssigns = false
-        let (probeData, _) = try await performRaw(
-            path: "student/diary",
-            queryItems: [
-                URLQueryItem(name: "studentId", value: String(bootstrap.studentId)),
-                URLQueryItem(name: "yearId", value: String(bootstrap.yearId)),
-                URLQueryItem(name: "weekStart", value: probeStart),
-                URLQueryItem(name: "weekEnd", value: probeEnd),
-                URLQueryItem(name: "withLaAssigns", value: "false")
-            ],
-            credentials: credentials
-        )
-        let probeResp = try? JSONDecoder().decode(ASURSODiaryResponse.self, from: probeData)
-        let probeDaysCount = probeResp?.weekDays?.count ?? 0
-        logs.append("probe(\(probeStart)..\(probeEnd), la=false): days=\(probeDaysCount), bytes=\(probeData.count)")
+        var rawResponses: [ASURSODiaryResponse] = []
 
-        if probeDaysCount == 0 {
-            let rawPreview = String(data: probeData.prefix(380), encoding: .utf8) ?? "<binary>"
-            logs.append("RAW probe: \(rawPreview)")
-            // Also try withLaAssigns=true just in case
-            if let (laData, _) = try? await performRaw(
-                path: "student/diary",
-                queryItems: [
-                    URLQueryItem(name: "studentId", value: String(bootstrap.studentId)),
-                    URLQueryItem(name: "yearId", value: String(bootstrap.yearId)),
-                    URLQueryItem(name: "weekStart", value: probeStart),
-                    URLQueryItem(name: "weekEnd", value: probeEnd),
-                    URLQueryItem(name: "withLaAssigns", value: "true")
-                ],
-                credentials: credentials
-            ),
-               let laResp = try? JSONDecoder().decode(ASURSODiaryResponse.self, from: laData),
-               (laResp.weekDays?.count ?? 0) > 0 {
-                useWithLaAssigns = true
-                logs.append("probe(la=true) succeeded with days=\(laResp.weekDays?.count ?? 0)")
-            }
+        // Always include the captured diary JSON directly if present so current week is 100% guaranteed
+        if let capturedJSON = credentials.capturedDiaryJSON,
+           let data = capturedJSON.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode(ASURSODiaryResponse.self, from: data),
+           (decoded.weekDays?.count ?? 0) > 0 {
+            rawResponses.append(decoded)
+            logs.append("imported captured JSON directly: days=\(decoded.weekDays?.count ?? 0)")
         }
 
         var weekRanges: [(Date, Date)] = []
         for offset in (-weeksBack)...weeksForward {
             if let start = samaraCalendar.date(byAdding: .day, value: offset * 7, to: anchorMonday),
-               let end = samaraCalendar.date(byAdding: .day, value: 6, to: start) {
+               let end = samaraCalendar.date(byAdding: .day, value: capturedSpanDays, to: start) {
                 weekRanges.append((start, end))
             }
         }
 
-        // Fetch weeks concurrently for snappy loading
-        var rawResponses: [ASURSODiaryResponse] = []
-        let laFlag = useWithLaAssigns ? "true" : "false"
+        // Fetch all weeks concurrently using the EXACT captured path & query parameters
         await withTaskGroup(of: (String, Result<ASURSODiaryResponse, Error>).self) { group in
             for (start, end) in weekRanges {
-                let startStr = apiDateFormatter.string(from: start)
-                let endStr = apiDateFormatter.string(from: end)
+                let startStr = formatWeekParam(start)
+                let endStr = formatWeekParam(end)
+                var q = baseQueryItems
+                q.append(URLQueryItem(name: "weekStart", value: startStr))
+                q.append(URLQueryItem(name: "weekEnd", value: endStr))
                 group.addTask {
                     do {
                         let resp = try await self.perform(
                             ASURSODiaryResponse.self,
-                            path: "student/diary",
-                            queryItems: [
-                                URLQueryItem(name: "studentId", value: String(bootstrap.studentId)),
-                                URLQueryItem(name: "yearId", value: String(bootstrap.yearId)),
-                                URLQueryItem(name: "weekStart", value: startStr),
-                                URLQueryItem(name: "weekEnd", value: endStr),
-                                URLQueryItem(name: "withLaAssigns", value: laFlag)
-                            ],
+                            path: diaryEndpointPath,
+                            queryItems: q,
                             credentials: credentials
                         )
                         return (startStr, .success(resp))

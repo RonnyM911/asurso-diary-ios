@@ -6,7 +6,7 @@ struct ASURSOLoginSheet: View {
     let baseURL: String
     let onCredentialsCaptured: (ASURSOSessionCredentials) -> Void
 
-    @State private var statusText: String = "Выберите «лицей № 16» (БЕЗ «ДО») и войдите"
+    @State private var statusText: String = "1. Выберите лицей № 16 (БЕЗ ДО) → 2. Откройте «Дневник»"
     @State private var isLoading: Bool = true
     @State private var triggerManualCheck: Bool = false
     @State private var triggerReload: Bool = false
@@ -83,102 +83,149 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
         config.websiteDataStore = .default()
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
-        // Inject JS interceptor at document start to capture ASURSO `at` token ONLY once inside the actual school portal
-        // (never prematurely on the organization selector / ESIA login screen).
+        // Intercept the REAL /webapi/student/diary request & response made by asurso.ru itself!
+        // We wait until /webapi/student/diary actually returns non-empty weekDays (so we NEVER
+        // close early on the org picker, "(ДО)", or main page before diary cookies & params are ready).
         let interceptorJS = """
         (function() {
             if (window.__myDiaryHooked) return;
             window.__myDiaryHooked = true;
             window.__myDiaryLatestAT = null;
+            window.__myDiaryLastDiaryURL = null;
+            window.__myDiaryLastDiaryJSON = null;
 
-            function isInsideSchoolApp(reqUrl) {
-                const href = (window.location.href || '').toLowerCase();
-                const u = (reqUrl || '').toLowerCase();
-                if (href.includes('/angular/school/') || href.includes('/student/')) return true;
-                if (u.includes('/webapi/student/') || u.includes('/webapi/context') || u.includes('/webapi/years/')) return true;
-                return false;
+            function postCapture(atToken, diaryUrl, diaryJson) {
+                if (!atToken || atToken.length < 6) return;
+                try {
+                    window.webkit.messageHandlers.asursoAuth.postMessage({
+                        type: 'diaryCaptured',
+                        token: String(atToken),
+                        diaryUrl: diaryUrl ? String(diaryUrl) : '',
+                        diaryJson: diaryJson ? String(diaryJson) : ''
+                    });
+                } catch (e) {}
             }
 
-            function reportToken(val, reqUrl, force) {
-                if (typeof val === 'string' && val.length >= 6) {
-                    window.__myDiaryLatestAT = val;
-                    if (force || isInsideSchoolApp(reqUrl)) {
-                        try {
-                            window.webkit.messageHandlers.asursoAuth.postMessage({
-                                type: 'at',
-                                token: val,
-                                url: window.location.href || '',
-                                reqUrl: reqUrl || ''
-                            });
-                        } catch (e) {}
-                    }
-                }
+            function isDiaryDataUrl(u) {
+                if (!u) return false;
+                const low = u.toLowerCase();
+                return low.includes('/webapi/student/diary') &&
+                       !low.includes('/diary/init') &&
+                       !low.includes('/diary/assigns') &&
+                       !low.includes('/diary/pastmandatory') &&
+                       !low.includes('/diary/get-attachments');
             }
 
             const origOpen = XMLHttpRequest.prototype.open;
             XMLHttpRequest.prototype.open = function(method, url) {
-                this.__myDiaryUrl = String(url || '');
                 try {
-                    const u = new URL(this.__myDiaryUrl, window.location.origin);
+                    this.__myDiaryUrl = new URL(String(url || ''), window.location.origin).href;
+                    const u = new URL(this.__myDiaryUrl);
                     const atParam = u.searchParams.get('at');
-                    if (atParam) reportToken(atParam, this.__myDiaryUrl, false);
-                } catch (e) {}
+                    if (atParam && atParam.length >= 6) {
+                        window.__myDiaryLatestAT = atParam;
+                    }
+                } catch (e) {
+                    this.__myDiaryUrl = String(url || '');
+                }
                 return origOpen.apply(this, arguments);
             };
 
             const origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
             XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
                 if (typeof name === 'string' && name.toLowerCase() === 'at') {
-                    reportToken(String(value), this.__myDiaryUrl || '', false);
+                    const v = String(value || '');
+                    if (v.length >= 6) {
+                        window.__myDiaryLatestAT = v;
+                        this.__myDiaryAT = v;
+                    }
                 }
                 return origSetHeader.apply(this, arguments);
+            };
+
+            const origSend = XMLHttpRequest.prototype.send;
+            XMLHttpRequest.prototype.send = function() {
+                const xhr = this;
+                if (isDiaryDataUrl(xhr.__myDiaryUrl)) {
+                    xhr.addEventListener('load', function() {
+                        try {
+                            const txt = xhr.responseText || '';
+                            window.__myDiaryLastDiaryURL = xhr.__myDiaryUrl;
+                            window.__myDiaryLastDiaryJSON = txt;
+                            const tok = xhr.__myDiaryAT || window.__myDiaryLatestAT || '';
+                            if (txt.includes('"weekDays"')) {
+                                const parsed = JSON.parse(txt);
+                                if (parsed && Array.isArray(parsed.weekDays) && parsed.weekDays.length > 0) {
+                                    postCapture(tok, xhr.__myDiaryUrl, txt);
+                                }
+                            }
+                        } catch (e) {}
+                    });
+                }
+                return origSend.apply(this, arguments);
             };
 
             const origFetch = window.fetch;
             window.fetch = function(input, init) {
                 const reqUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                let fullUrl = reqUrl;
+                try { fullUrl = new URL(reqUrl, window.location.origin).href; } catch (e) {}
+                let reqAT = null;
                 try {
                     if (init && init.headers) {
                         if (init.headers instanceof Headers) {
-                            const v = init.headers.get('at');
-                            if (v) reportToken(v, reqUrl, false);
+                            reqAT = init.headers.get('at');
                         } else if (typeof init.headers === 'object') {
                             for (const k of Object.keys(init.headers)) {
-                                if (k.toLowerCase() === 'at') reportToken(String(init.headers[k]), reqUrl, false);
+                                if (k.toLowerCase() === 'at') reqAT = String(init.headers[k]);
                             }
                         }
                     }
+                    if (reqAT && reqAT.length >= 6) window.__myDiaryLatestAT = reqAT;
                 } catch (e) {}
-                return origFetch.apply(this, arguments);
+
+                const p = origFetch.apply(this, arguments);
+                if (isDiaryDataUrl(fullUrl)) {
+                    p.then(resp => {
+                        try {
+                            resp.clone().text().then(txt => {
+                                window.__myDiaryLastDiaryURL = fullUrl;
+                                window.__myDiaryLastDiaryJSON = txt;
+                                const tok = reqAT || window.__myDiaryLatestAT || '';
+                                const parsed = JSON.parse(txt);
+                                if (parsed && Array.isArray(parsed.weekDays) && parsed.weekDays.length > 0) {
+                                    postCapture(tok, fullUrl, txt);
+                                }
+                            }).catch(() => {});
+                        } catch (e) {}
+                    }).catch(() => {});
+                }
+                return p;
             };
 
-            window.__myDiaryScanStorage = function(force) {
-                if (window.__myDiaryLatestAT && (force || isInsideSchoolApp(''))) {
-                    reportToken(window.__myDiaryLatestAT, '', true);
-                    return window.__myDiaryLatestAT;
-                }
-                const stores = [window.sessionStorage, window.localStorage];
-                for (const st of stores) {
-                    if (!st) continue;
-                    for (let i = 0; i < st.length; i++) {
-                        const key = st.key(i);
-                        const val = st.getItem(key) || '';
-                        if (key && key.toLowerCase() === 'at' && val.length >= 6) {
-                            if (force || isInsideSchoolApp('')) {
-                                reportToken(val, '', true);
-                                return val;
+            window.__myDiaryManualCapture = function() {
+                let tok = window.__myDiaryLatestAT;
+                if (!tok) {
+                    const stores = [window.sessionStorage, window.localStorage];
+                    for (const st of stores) {
+                        if (!st) continue;
+                        for (let i = 0; i < st.length; i++) {
+                            const key = st.key(i);
+                            const val = st.getItem(key) || '';
+                            if (key && key.toLowerCase() === 'at' && val.length >= 6) { tok = val; break; }
+                            if (val.includes('"at"')) {
+                                try {
+                                    const parsed = JSON.parse(val);
+                                    if (parsed && parsed.at) { tok = String(parsed.at); break; }
+                                } catch (e) {}
                             }
                         }
-                        if (val.includes('"at"')) {
-                            try {
-                                const parsed = JSON.parse(val);
-                                if (parsed && parsed.at && (force || isInsideSchoolApp(''))) {
-                                    reportToken(String(parsed.at), '', true);
-                                    return String(parsed.at);
-                                }
-                            } catch (e) {}
-                        }
+                        if (tok) break;
                     }
+                }
+                if (tok) {
+                    postCapture(tok, window.__myDiaryLastDiaryURL || '', window.__myDiaryLastDiaryJSON || '');
+                    return tok;
                 }
                 return null;
             };
@@ -199,8 +246,7 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         context.coordinator.webView = webView
 
-        // Clear only asurso.ru cookies so user can pick the right organization (NOT "(ДО)")
-        // while keeping gosuslugi.ru cookies intact for quick re-login.
+        // Clear only asurso.ru cookies so user can cleanly select the school (NOT "(ДО)")
         let targetHost = URL(string: baseURL)?.host?.lowercased() ?? "asurso.ru"
         config.websiteDataStore.httpCookieStore.getAllCookies { cookies in
             let group = DispatchGroup()
@@ -259,23 +305,27 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
                   !token.isEmpty else {
                 return
             }
-            finalizeCapture(atToken: token)
+            let diaryUrl = body["diaryUrl"] as? String
+            let diaryJson = body["diaryJson"] as? String
+            finalizeCapture(
+                atToken: token,
+                diaryUrl: (diaryUrl?.isEmpty == false) ? diaryUrl : nil,
+                diaryJson: (diaryJson?.isEmpty == false) ? diaryJson : nil
+            )
         }
 
         func tryManualCapture() {
             guard let webView = webView else { return }
-            webView.evaluateJavaScript("window.__myDiaryScanStorage ? window.__myDiaryScanStorage(true) : null;") { [weak self] result, _ in
-                if let token = result as? String, !token.isEmpty {
-                    self?.finalizeCapture(atToken: token)
-                } else {
+            webView.evaluateJavaScript("window.__myDiaryManualCapture ? window.__myDiaryManualCapture() : null;") { [weak self] result, _ in
+                if result == nil {
                     DispatchQueue.main.async {
-                        self?.parent.statusText = "Выберите школу (БЕЗ «ДО») и откройте раздел «Дневник», затем нажмите «Готово»."
+                        self?.parent.statusText = "Откройте «Дневник» внутри АСУ РСО, чтобы загрузились уроки, затем нажмите «Готово»."
                     }
                 }
             }
         }
 
-        private func finalizeCapture(atToken: String) {
+        private func finalizeCapture(atToken: String, diaryUrl: String?, diaryJson: String?) {
             guard !didCapture, let webView = webView else { return }
             let targetHost = URL(string: parent.baseURL)?.host?.lowercased() ?? "asurso.ru"
 
@@ -290,14 +340,21 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
                 guard !cookieHeader.isEmpty else { return }
                 self.didCapture = true
 
+                let safeJson: String? = {
+                    guard let j = diaryJson, j.utf8.count < 40_000 else { return nil }
+                    return j
+                }()
+
                 let creds = ASURSOSessionCredentials(
                     atToken: atToken,
                     cookieHeader: cookieHeader,
                     baseURL: self.parent.baseURL,
-                    capturedAt: Date()
+                    capturedAt: Date(),
+                    capturedDiaryURL: diaryUrl,
+                    capturedDiaryJSON: safeJson
                 )
                 DispatchQueue.main.async {
-                    self.parent.statusText = "Сессия школы получена! Загружаю оценки..."
+                    self.parent.statusText = "Дневник найден! Загружаю оценки..."
                     self.parent.onCaptured(creds)
                 }
             }
@@ -318,13 +375,14 @@ private struct ASURSOWebViewRepresentable: UIViewRepresentable {
                 let urlStr = (webView.url?.absoluteString ?? "").lowercased()
                 if urlStr.contains("gosuslugi") {
                     self.parent.statusText = "Войдите через Госуслуги..."
+                } else if urlStr.contains("/angular/school/studentdiary") {
+                    self.parent.statusText = "Жду загрузки уроков дневника..."
                 } else if urlStr.contains("/angular/school/") {
-                    self.parent.statusText = "Школа открылась — подхватываю сессию..."
+                    self.parent.statusText = "Откройте вкладку «Дневник» в меню сайта!"
                 } else {
-                    self.parent.statusText = "Выберите «лицей № 16» (БЕЗ «ДО») и нажмите Войти"
+                    self.parent.statusText = "1. Выберите лицей № 16 (БЕЗ ДО) → 2. Откройте «Дневник»"
                 }
             }
-            webView.evaluateJavaScript("window.__myDiaryScanStorage ? window.__myDiaryScanStorage(false) : null;", completionHandler: nil)
         }
 
         func webView(

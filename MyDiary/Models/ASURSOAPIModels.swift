@@ -163,4 +163,6 @@ struct ASURSOSessionCredentials: Codable {
     let cookieHeader: String
     let baseURL: String
     let capturedAt: Date
+    var capturedDiaryURL: String? = nil
+    var capturedDiaryJSON: String? = nil
 }
